@@ -99,7 +99,7 @@ npm run aiw -- drive
 
 承認ゲートを通した後、次のゲートまでの区間（`auto: true` を宣言したステップ）を、
 人間の代わりに `aiw exec` → `aiw run` と叩き続ける。**判定には関与しない**（承認・却下・halt の resume をしない）。
-設計の正本は `docs/design-auto.md`（停止条件 A1〜A27）。
+停止条件は A1〜A27（番号は `src/engine/auto.ts` と `test/auto.test.ts` に対応する）。
 
 ```powershell
 aiw auto              # 止まったら理由の1行・この起動の実行表・status --summary・次の一手を出す
@@ -142,7 +142,28 @@ npm run aiw -- new-task     # state を task-planning へ戻し、user-task.md �
 
 その後 `user-task.md` に依頼を書いて `aiw drive`。`drive` の完了時プロンプトから `y` を選んでも同じ。
 
-### `aiw pr` — タスクの記録から draft PR を作る（v1・設計は `docs/design-pr.md`）
+### `aiw new-task --lite` — 小さいタスクを軽い流れで
+
+変更が数ファイルで済む単一タスク用。起票のときに人が指定する（途中では切り替わらない）。
+
+```powershell
+npm run aiw -- new-task --lite     # = --profile lite。state を plan へ
+```
+
+| | 通常 | lite |
+|---|---|---|
+| 工程 | task-planning → research → implementation → review →（fix → improve-check）→ reflection | plan → implementation → review →（fix → improve-check を 1 回だけ）→ 完了 |
+| 人の承認 | 工程ごと | 完了の直前に 1 回（その画面に、人が見ずに通った工程と修正範囲が出る） |
+| 修正 | 最大 3 回 | 1 回。直しきれなければ止まって人に渡す |
+| 知識ファイル | reflection が更新 | 更新しない。review の Backlog は `backlog-inbox.md` に溜まり、次の通常タスクの reflection が取り込む |
+
+- 変更ファイル数（宣言・実際）が上限（`profiles.lite.limits.maxChangedFiles`・既定 5）を超えると、止まって承認を求める。
+  続けるなら `aiw approve`、計画し直すなら `aiw reject <理由>`、通常の流れにするなら `aiw new-task`
+- 人の判断が要る項目（`[要回答]`）があれば plan で止まる。`current-task.md` の `## Open Decisions` に答えを書いて承認すると plan をやり直す
+- 検査（diff-scope・verify-local・契約・token-range）は通常と同じ。feature（複数フェーズ）の途中では使えない
+- 工程の定義は `config/workflow.yaml` の `profiles`
+
+### `aiw pr` — タスクの記録から draft PR を作る（v1）
 
 reflection の承認後に人間が手で打つ。**公開（draft の解除）は人間の操作**（公開ボタン = 署名）。
 
