@@ -139,7 +139,15 @@ function zoneEdges(config: WorkflowConfig, include: (step: WorkflowStep) => bool
   const edges = new Map<string, string[]>();
   for (const id of zone) {
     const step = config.steps[id];
-    const next = step.approval ? [] : Object.values(step.transitions).map((t) => t.next);
+    // 2026-12-15（docs/design-lite.md H）: `approval.onResults` を持つゲートは、挙げた結果のときだけ止まる。
+    // それ以外の結果の辺は無人でたどるので区間に含める（含めないと予算の導出と循環の検査が、実際にたどる辺を見落とす）
+    const gatedResults = step.approval ? step.approval.onResults : [];
+    const next =
+      gatedResults === undefined
+        ? []
+        : Object.entries(step.transitions)
+            .filter(([result]) => !gatedResults.includes(result))
+            .map(([, t]) => t.next);
     edges.set(id, [...new Set(next.filter((n) => zone.has(n)))]);
   }
   return edges;

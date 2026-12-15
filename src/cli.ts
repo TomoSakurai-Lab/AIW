@@ -149,9 +149,17 @@ async function enginePromptCmd(stepArg?: string): Promise<void> {
 
 // `aiw status [--summary] [--json]`. Plain `status` keeps its original contract (statusView JSON);
 // `--summary` adds the M1 confirmation summary, as text by default or structured with `--json`.
+/** 進行中のタスクのプロファイルを表示の先頭に付ける（プロファイルなしなら空文字 = 今までと同じ表示） */
+function profileTag(root: string): string {
+  const profile = readEngineState(root).profile;
+  return profile ? `[${profile}] ` : "";
+}
+
 function printStatus(withSummary: boolean, asJson: boolean): void {
   const root = engineRoot();
-  const view = statusView(root, loadConfig(root));
+  const inbox = backlogInboxCount(root);
+  // 表示用フィールドの追加のみ: 未転記の backlog があるときだけ件数を足す（無ければ今までと同じ形）
+  const view = { ...statusView(root, loadConfig(root)), ...(inbox > 0 ? { backlogInbox: inbox } : {}) };
   if (!withSummary) {
     console.log(JSON.stringify(view, null, 2));
     return;
@@ -164,7 +172,7 @@ function printStatus(withSummary: boolean, asJson: boolean): void {
     console.log(JSON.stringify({ state: view, claimed: summary, observed }, null, 2));
     return;
   }
-  console.log(`step: ${view.currentStep}  status: ${view.status}${view.pendingApproval ? `  (awaiting approval: ${view.pendingApproval})` : ""}`);
+  console.log(`${view.profile ? `[${view.profile}] ` : ""}step: ${view.currentStep}  status: ${view.status}${view.pendingApproval ? `  (awaiting approval: ${view.pendingApproval})` : ""}`);
   if (view.haltedReason) {
     console.log(`halted: ${view.haltedReason}`);
   }
@@ -504,7 +512,7 @@ async function engineAutoCmd(opts: {
       }
       const next = engineNext(root, config);
       out("");
-      out(`next: ${next.action}`);
+      out(`next: ${profileTag(root)}${next.action}`);
     }
   }
   if (opts.json) {
@@ -641,7 +649,7 @@ program
   .action(() => {
     const root = engineRoot();
     const s = engineNext(root, loadConfig(root));
-    console.log(`next: ${s.action}`);
+    console.log(`next: ${profileTag(engineRoot())}${s.action}`);
     console.log(`reason: ${s.reason}`);
   });
 
@@ -802,7 +810,7 @@ async function runShellCommand(command: string, args: string[]): Promise<void> {
     case "next": {
       const root = engineRoot();
       const s = engineNext(root, loadConfig(root));
-      console.log(`next: ${s.action}`);
+      console.log(`next: ${profileTag(engineRoot())}${s.action}`);
       console.log(`reason: ${s.reason}`);
       return;
     }
@@ -1025,7 +1033,7 @@ ${formatBriefing(buildBriefing(root, config, gate))}
       if (step.executor !== "clipboard") {
         // auto モード中の無人区間のステップは聞かずに auto へ。区間の規則は auto と同じ関数で見る。
         if (autoMode && autoIneligibility(step) === null) {
-          console.log(`▶ auto モード: "${state.currentStep}" から無人区間を進めます。`);
+          console.log(`▶ ${profileTag(root)}auto モード: "${state.currentStep}" から無人区間を進めます。`);
           if (await runAutoLeg()) {
             continue;
           }

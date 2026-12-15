@@ -96,7 +96,7 @@ export function currentTaskWindow(records: LogRecord[]): LogRecord[] {
   let start = 0;
   for (let i = records.length - 1; i >= 0; i--) {
     const r = records[i];
-    if (r.event === "transition" && r.from === "reflection") {
+    if (isTaskBoundary(r)) {
       start = i + 1;
       break;
     }
@@ -113,7 +113,7 @@ export function currentTaskWindow(records: LogRecord[]): LogRecord[] {
  * 境界の定義を2箇所に持たないため、ここに置く。
  */
 export function completedTaskWindow(records: LogRecord[], endAt: Date): LogRecord[] | null {
-  const isBoundary = (r: LogRecord): boolean => r.event === "transition" && r.from === "reflection";
+  const isBoundary = isTaskBoundary;
   const end = records.findIndex((r) => isBoundary(r) && Date.parse(String(r.timestamp ?? "")) >= endAt.getTime());
   if (end < 0) {
     return null;

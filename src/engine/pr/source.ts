@@ -193,7 +193,9 @@ function readProcess(root: string, stamp: string): ProcessRecord {
       fixRuns++;
     }
     if (r.event === "transition" && r.from === "improve-check") {
-      improveCheckPassed = r.to === "reflection";
+      // fix へ戻らなかった（= isRetry でない）なら通った。遷移先の名前では見ない
+      // （reflection を持たないプロファイルでも同じ判定・docs/design-lite.md A）
+      improveCheckPassed = r.isRetry !== true;
     }
   }
   const diffScope = { passed: 0, failed: 0, skipped: 0 };

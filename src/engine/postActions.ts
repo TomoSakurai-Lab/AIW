@@ -174,7 +174,9 @@ const archiveArtifacts: PostActionFn = ({ root, draft }) => {
     // archive 後に削除する**（task-metadata と同じライフサイクル）。
     // ソーク窓の実測: archive 直近3件の ac-* は 0 件——退避されず、次タスクへ持ち越されていた。
     "ac-manifest.json",
-    "ac-result.json"
+    "ac-result.json",
+    // 2026-12-15: この振り返りが取り込んだ未転記の backlog の写し（clearBacklogInbox が消す前の記録）。無ければ何もしない
+    BACKLOG_INBOX_FILE
   ]) {
     const src = abs(root, f);
     if (existsSync(src)) {
@@ -493,7 +495,16 @@ const discardAttempts: PostActionFn = ({ root }) => {
   rmSync(rootPaths(root).attemptsDir, { recursive: true, force: true });
 };
 
+/**
+ * 取り込み済みの backlog-inbox.md を消す（通常の振り返りの承認後）。写しは archiveArtifacts がタスクの記録へ残している。
+ * 却下されたときは走らないので inbox は残り、再実行でもう一度取り込める（backlog.md はスナップショットへ戻る）。冪等
+ */
+const clearBacklogInbox: PostActionFn = ({ root }) => {
+  rmSync(abs(root, BACKLOG_INBOX_FILE), { force: true });
+};
+
 export const defaultPostActions: PostActionRegistry = {
+  clearBacklogInbox,
   writeTaskMetadata,
   carryBacklog,
   discardAttempts,
