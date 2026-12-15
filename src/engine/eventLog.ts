@@ -1,5 +1,6 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { parseJsonText } from "./jsonText.js";
 import { rootPaths } from "./paths.js";
 
 export type EventType =
@@ -83,9 +84,28 @@ export function appendEvent(root: string, event: EventType, fields: Record<strin
     inputTokens: null,
     outputTokens: null,
     cacheReadTokens: null,
-    ...fields
+    ...fields,
+    ...profileField(root)
   };
   appendFileSync(eventLog, `${JSON.stringify(record)}\n`, "utf8");
+}
+
+/**
+ * 進行中のタスクのプロファイル名（docs/design-lite.md G・確定判断 9）。**全イベントへ足す**ので、集計で通常と分けられる。
+ * プロファイル未指定のときはキーを足さない（既存イベントの形は不変・「キーなし = 通常」）。
+ * state.json が読めないときも足さない——記録の付加情報のために、イベントの追記そのものを落とさない
+ */
+function profileField(root: string): { profile?: string } {
+  try {
+    const { stateFile } = rootPaths(root);
+    if (!existsSync(stateFile)) {
+      return {};
+    }
+    const profile = (parseJsonText(readFileSync(stateFile, "utf8")).value as { profile?: unknown }).profile;
+    return typeof profile === "string" && profile ? { profile } : {};
+  } catch {
+    return {};
+  }
 }
 
 export function eventLogPath(root: string): string {

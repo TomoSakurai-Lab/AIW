@@ -4,6 +4,7 @@ import { currentTaskWindow, readEventLog } from "./observed.js";
 import { rootPaths } from "./paths.js";
 import { parseJsonText } from "./jsonText.js";
 import { archiveSnapshots, discardSnapshots } from "./knowledgeSnapshot.js";
+import { countTriStatusAny, extractSection, stripHtmlComments } from "./sections.js";
 import type { EngineState, Status, WorkflowConfig, WorkflowStep } from "./types.js";
 
 export type PostActionContext = {
@@ -386,7 +387,116 @@ const advancePhase: PostActionFn = ({ root, result, nextPhaseId, draft }) => {
   draft.phase = nextPhaseId;
 };
 
+// ---------------------------------------------------------------------------
+// reflection を持たないプロファイルの後始末（2026-12-15・docs/design-lite.md E）
+// ---------------------------------------------------------------------------
+
+/** 未転記の backlog の置き場。書くのは carryBacklog、空にするのは通常タスクの reflection（Skill の手順） */
+export const BACKLOG_INBOX_FILE = "backlog-inbox.md";
+
+/**
+ * task-metadata.json を**エンジンが**書く。機械的に埋まる項目だけ——要約やタグを AI に書かせる工程（reflection）が無いので、
+ * 書けないものは null のまま残す（埋めたふりをしない）。archiveArtifacts の前に置く（退避されるのはこのファイル）。
+ * 冪等: 同じ入力から同じ内容で上書きする
+ */
+const writeTaskMetadata: PostActionFn = ({ root, config, draft }) => {
+  const read = (f: string): string | null => (existsSync(abs(root, f)) ? readFileSync(abs(root, f), "utf8") : null);
+  const task = read("current-task.md");
+  // `# Task` の見出しに続く最初の本文行（見出しだけの `# Task` と `# Task: 名前` の両方を受ける）
+  let taskName: string | null = null;
+  if (task) {
+    const lines = task.split(/\r?\n/);
+    const i = lines.findIndex((l) => /^#\s+Task\b/.test(l));
+    if (i >= 0) {
+      const inline = lines[i].replace(/^#\s+Task\s*[:：]?\s*/, "").trim();
+      taskName = inline || lines.slice(i + 1).find((l) => l.trim() && !l.startsWith("#"))?.trim() || null;
+    }
+  }
+  // 受け入れ条件の三値は current-result.md の宣言節から数える（表でも箇条書きでも・sections.ts）。節が無ければ null（0 件ではない）
+  const result = read("current-result.md");
+  const tri = result ? countTriStatusAny(result, "## Acceptance Criteria Verification") : null;
+  const acceptanceCriteria = tri ? { pass: tri.pass, fail: tri.fail, notVerified: tri.notVerified, unrecognized: tri.unrecognized } : null;
+  const window = (() => {
+    const records = readEventLog(root);
+    return Array.isArray(records) ? currentTaskWindow(records) : [];
+  })();
+  // 件数は change-limit の記録から写す（数え直さない）。無ければ null
+  const limitCount = (mode: string): number | null => {
+    for (let i = window.length - 1; i >= 0; i--) {
+      const r = window[i];
+      if (r.event !== "validation.completed" || !Array.isArray(r.results)) continue;
+      const hit = (r.results as Array<{ type?: string; detail?: { mode?: string; count?: number } }>).find(
+        (x) => x.type === "change-limit" && x.detail?.mode === mode && typeof x.detail?.count === "number"
+      );
+      if (hit) return hit.detail!.count!;
+    }
+    return null;
+  };
+  const metadata = {
+    featureId: null,
+    featureName: null,
+    phaseId: null,
+    phaseName: null,
+    taskName,
+    summary: null,
+    tags: [],
+    profile: config.activeProfile ?? null,
+    writtenBy: "engine",
+    metrics: {
+      acceptanceCriteria,
+      fixAttempts: draft.fixAttempts,
+      declaredFiles: limitCount("declared"),
+      changedFiles: limitCount("changed")
+    }
+  };
+  writeFileSync(abs(root, "task-metadata.json"), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+};
+
+/**
+ * review の `## Backlog` を backlog-inbox.md へ**そのまま**追記する（採番も整形もしない——それは backlog-rules に従う reflection の仕事）。
+ * 節が空・「なし」だけなら何もしない。restoreTemplates（current-review.md を白紙へ戻す）より前に置く。
+ * 冪等: 同じ見出し（タスクの開始時刻）の塊が既にあれば足さない（resume で二重に積まない）
+ */
+const carryBacklog: PostActionFn = ({ root, config }) => {
+  const reviewFile = abs(root, "current-review.md");
+  if (!existsSync(reviewFile)) return;
+  const body = extractSection(stripHtmlComments(readFileSync(reviewFile, "utf8")), "## Backlog");
+  if (body === null) return;
+  const text = body.trim();
+  if (!text || /^(なし|無し|none|n\/a|-)[。.]?$/i.test(text)) return;
+  const records = readEventLog(root);
+  const window = Array.isArray(records) ? currentTaskWindow(records) : [];
+  const startedAt = String(window[0]?.timestamp ?? "unknown");
+  const heading = `## ${startedAt} 開始のタスク（${config.activeProfile ?? "profile なし"}・review の Backlog）`;
+  const inbox = abs(root, BACKLOG_INBOX_FILE);
+  const current = existsSync(inbox) ? readFileSync(inbox, "utf8") : "";
+  if (current.includes(heading)) return;
+  const head = current.trim()
+    ? current.replace(/\s*$/, "\n\n")
+    : "# Backlog Inbox\n\n未転記の backlog。通常タスクの reflection が backlog.md へ転記し、転記した塊をここから消す。\n\n";
+  writeFileSync(inbox, `${head}${heading}\n\n${text}\n`, "utf8");
+};
+
+/** backlog-inbox.md の未転記の塊の数（表示用）。ファイルが無ければ 0 */
+export function backlogInboxCount(root: string): number {
+  const inbox = abs(root, BACKLOG_INBOX_FILE);
+  if (!existsSync(inbox)) return 0;
+  return readFileSync(inbox, "utf8").split(/\r?\n/).filter((l) => /^##\s/.test(l)).length;
+}
+
+/**
+ * attempts/ を消す（archiveArtifacts が複製した後）。消さないと次のタスクの archive に前のタスクの result-N.md が入り続ける
+ * （実測 2026-12-15: archive 内の result-N.md が 347 本まで単調増加）。冪等（無ければ何もしない）。
+ * ⚠️ 通常プロファイルの postActions には足していない（別件として起票・docs/design-lite.md 決定ログ 7）
+ */
+const discardAttempts: PostActionFn = ({ root }) => {
+  rmSync(rootPaths(root).attemptsDir, { recursive: true, force: true });
+};
+
 export const defaultPostActions: PostActionRegistry = {
+  writeTaskMetadata,
+  carryBacklog,
+  discardAttempts,
   snapshotResult,
   discardTaskMetadata,
   discardAcArtifacts,

@@ -46,6 +46,16 @@ export type Observed = {
 type LogRecord = Record<string, unknown>;
 
 /**
+ * タスクの境界になる遷移（境界の定義はここ 1 箇所）。
+ *  - reflection からの遷移（今までの規則。過去のログもこれで切れる）
+ *  - `taskBoundary: true` の印が付いた遷移（2026-12-15・docs/design-lite.md A。reflection を持たないプロファイルが
+ *    遷移の postActions でタスクを退避したとき、エンジンが付ける・completion.ts の taskBoundaryField）
+ */
+export function isTaskBoundary(r: LogRecord): boolean {
+  return r.event === "transition" && (r.from === "reflection" || r.taskBoundary === true);
+}
+
+/**
  * Event Log を読む。**三値**（レコード列 / missing / unreadable）を保つこと。
  * 「読めなかった」を空配列へ潰すと、記録が無いのか読めなかったのかが区別できなくなる。
  *

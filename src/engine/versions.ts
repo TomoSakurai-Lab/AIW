@@ -76,8 +76,12 @@ export function versionInfo(root: string, config: WorkflowConfig, stepId: string
   const paths = rootPaths(root);
   const versions = (config.versions ?? {}) as any;
 
-  const promptKey = PROMPT_KEY[stepId];
-  const promptFile = promptKey ? path.join(paths.promptsDir, `${stepId}.md`) : null;
+  // 表に無い工程（プロファイルが足した工程など）は、prompts/<工程 ID>.md があれば工程 ID を camelCase にしたキーで引く
+  // （2026-12-15・docs/design-lite.md A。工程名をこの表へ足さなくても、どの版のプロンプトで走ったかが Event Log に残る）
+  const fallbackPrompt = path.join(paths.promptsDir, `${stepId}.md`);
+  const promptKey =
+    PROMPT_KEY[stepId] ?? (existsSync(fallbackPrompt) ? stepId.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase()) : undefined);
+  const promptFile = promptKey ? fallbackPrompt : null;
 
   const tmpl = TEMPLATE_KEY[stepId];
   const templateFile = tmpl ? path.join(paths.templatesDir, tmpl[1]) : null;

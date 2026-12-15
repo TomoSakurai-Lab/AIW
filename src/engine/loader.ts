@@ -3,6 +3,8 @@ import { parse as parseYaml } from "yaml";
 import { rootPaths } from "./paths.js";
 import { resolvePreflight } from "./preflight.js";
 import {
+  ASK_ALLOWED_VALIDATORS,
+  type ProfileDef,
   DEFAULT_EXECUTOR,
   EFFORT_LEVELS,
   EXECUTOR_NAMES,
@@ -192,28 +194,9 @@ export function loadWorkflow(root: string): WorkflowConfig {
 
   const steps: Record<string, WorkflowStep> = {};
   for (const [id, step] of Object.entries<any>(parsed.steps)) {
-    if (!step || typeof step !== "object") {
-      throw new Error(`Step "${id}" is not an object.`);
-    }
-    if (step.id !== undefined && step.id !== id) {
-      throw new Error(
-        `Step "${id}" declares a conflicting id "${step.id}" in its body. Remove it; id is injected from the map key.`
-      );
-    }
-    const effort = resolveEffort(id, step.effort);
-    resolveAuto(id, step.auto);
-    resolveHumanInput(id, step);
-    const preflight = resolvePreflight(id, step.preflight); // BL-286: 書き損じはロード時に落とす
-    steps[id] = {
-      id,
-      ...step,
-      ...(preflight ? { preflight } : {}),
-      executor: resolveExecutor(id, step.executor),
-      // 未指定は「キーごと落とす」。undefined を残すと `?? settings` の解決に影響しないが、
-      // JSON 化した config の差分に空欄が並ぶので、宣言が無いことをそのまま形で表す。
-      ...(effort ? { effort } : {})
-    } as WorkflowStep;
+    steps[id] = resolveStep(id, step);
   }
+  const profiles = resolveProfiles(parsed.profiles, parsed.steps, steps);
 
   const { settings, deprecations } = migrateSettings(parsed.settings ?? {});
   // BL-289: executor の effort の既定も、ステップの effort と同じ値の集合で読み込み時に検査する（実行して初めて弾かれるより早く分かる）
@@ -230,8 +213,155 @@ export function loadWorkflow(root: string): WorkflowConfig {
     versions: parsed.versions,
     artifacts: parsed.artifacts ?? {},
     steps,
+    ...(profiles ? { profiles } : {}),
     auditPolicy: parsed.auditPolicy
   };
+}
+
+/** 1 工程の読み込み（検査と既定値の注入）。`steps` とプロファイルの工程の両方がここを通る */
+function resolveStep(id: string, step: any): WorkflowStep {
+  if (!step || typeof step !== "object") {
+    throw new Error(`Step "${id}" is not an object.`);
+  }
+  if (step.id !== undefined && step.id !== id) {
+    throw new Error(
+      `Step "${id}" declares a conflicting id "${step.id}" in its body. Remove it; id is injected from the map key.`
+    );
+  }
+  const effort = resolveEffort(id, step.effort);
+  resolveAuto(id, step.auto);
+  resolveHumanInput(id, step);
+  resolveAsk(id, step);
+  const preflight = resolvePreflight(id, step.preflight); // BL-286: 書き損じはロード時に落とす
+  return {
+    id,
+    ...step,
+    ...(preflight ? { preflight } : {}),
+    executor: resolveExecutor(id, step.executor),
+    // 未指定は「キーごと落とす」。undefined を残すと `?? settings` の解決に影響しないが、
+    // JSON 化した config の差分に空欄が並ぶので、宣言が無いことをそのまま形で表す。
+    ...(effort ? { effort } : {})
+  } as WorkflowStep;
+}
+
+/**
+ * `onViolation: ask` を宣言できるのは ASK_ALLOWED_VALIDATORS の種類だけ（不変条件 4: 既存の halt を ask に落とさない）。
+ * 効かないまま黙って通すのではなく、ロード時に落とす（プロファイルの工程も resolveStep を通るので同じ）
+ */
+function resolveAsk(id: string, step: any): void {
+  const validators: unknown[] = Array.isArray(step.validators) ? step.validators : [];
+  for (const v of validators as any[]) {
+    if (v && v.onViolation === "ask" && !(ASK_ALLOWED_VALIDATORS as readonly string[]).includes(v.type)) {
+      throw new Error(
+        `Step "${id}" validator "${v.type}" declares onViolation: ask. ` +
+          `ask を宣言できるのは ${ASK_ALLOWED_VALIDATORS.join(", ")} だけ（既存の halt を ask に落とさない・不変条件 4）。`
+      );
+    }
+  }
+}
+
+/**
+ * プロファイル（docs/design-lite.md A）。`profiles.<name>.steps.<id>` は全文を書くか、`from: <通常の工程 ID>` で通常の定義を引く。
+ *
+ * - `from` は**キー単位の置き換え**（浅い上書き）。深いマージはしない——「どの validator が効いているか」を定義を読むだけで言えるように
+ * - `extraValidators` は引いた `validators` の**末尾へ足す**。`validators` を書いて丸ごと置き換えると既存の検査が落ちるので、
+ *   足すだけの口を別に持つ（`from` と一緒に `validators` を書くことは拒否する）
+ * - `retryPolicy.maxRetries` は引いた値より**上げられない**（不変条件 4: fixAttempts の有界化）
+ */
+function resolveProfiles(
+  raw: unknown,
+  rawSteps: Record<string, any>,
+  baseSteps: Record<string, WorkflowStep>
+): Record<string, ProfileDef> | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw !== "object") {
+    throw new Error("workflow.yaml `profiles` is not a map.");
+  }
+  const out: Record<string, ProfileDef> = {};
+  for (const [name, def] of Object.entries<any>(raw as Record<string, any>)) {
+    if (!def || typeof def !== "object" || !def.steps || typeof def.steps !== "object") {
+      throw new Error(`Profile "${name}" is missing a \`steps\` map.`);
+    }
+    const steps: Record<string, WorkflowStep> = {};
+    for (const [id, body] of Object.entries<any>(def.steps)) {
+      const where = `profiles.${name}.steps.${id}`;
+      if (!body || typeof body !== "object") {
+        throw new Error(`${where} is not an object.`);
+      }
+      const { from, extraValidators, ...own } = body;
+      let merged: any = own;
+      if (from !== undefined) {
+        const base = rawSteps[from];
+        if (typeof from !== "string" || !base) {
+          throw new Error(`${where} declares from: ${JSON.stringify(from)}, which is not a step in \`steps\`.`);
+        }
+        if (own.validators !== undefined) {
+          throw new Error(
+            `${where} は from と validators を同時に書いている。置き換えると引いた検査が落ちるので拒否する。足すなら extraValidators を使う。`
+          );
+        }
+        const baseMax = base.retryPolicy?.maxRetries;
+        const ownMax = own.retryPolicy?.maxRetries;
+        if (typeof baseMax === "number" && typeof ownMax === "number" && ownMax > baseMax) {
+          throw new Error(`${where} は retryPolicy.maxRetries を ${baseMax} から ${ownMax} へ上げている。下げることしかできない（不変条件 4）。`);
+        }
+        if (base.retryPolicy && own.retryPolicy === null) {
+          throw new Error(`${where} は retryPolicy を消している。上限は外せない（不変条件 4）。`);
+        }
+        merged = { ...base, ...own };
+      }
+      if (extraValidators !== undefined) {
+        if (!Array.isArray(extraValidators)) {
+          throw new Error(`${where}.extraValidators is not a list.`);
+        }
+        merged = { ...merged, validators: [...(Array.isArray(merged.validators) ? merged.validators : []), ...extraValidators] };
+      }
+      steps[id] = resolveStep(id, merged);
+    }
+    if (typeof def.entry !== "string" || !steps[def.entry]) {
+      throw new Error(`Profile "${name}" entry ${JSON.stringify(def.entry)} is not one of its steps.`);
+    }
+    // 遷移先は、そのプロファイルの工程か終端（どの工程でもない名前）。通常の工程へ出ていく遷移は書き損じとして落とす
+    for (const [id, step] of Object.entries(steps)) {
+      for (const [result, t] of Object.entries(step.transitions ?? {})) {
+        if (!steps[t.next] && baseSteps[t.next]) {
+          throw new Error(
+            `profiles.${name}.steps.${id}.transitions.${result} は "${t.next}" へ遷移するが、それはこのプロファイルの工程ではない。`
+          );
+        }
+      }
+    }
+    const max = def.limits?.maxChangedFiles;
+    if (max !== undefined && (typeof max !== "number" || !Number.isInteger(max) || max <= 0)) {
+      throw new Error(`Profile "${name}" limits.maxChangedFiles must be a positive integer.`);
+    }
+    out[name] = { entry: def.entry, ...(def.limits ? { limits: def.limits } : {}), steps };
+  }
+  return out;
+}
+
+/**
+ * プロファイルを当てた設定を返す（docs/design-lite.md A）。**`steps` を差し替えるだけ。**
+ *
+ * - `name` が null / undefined → **渡された設定をそのまま返す**（同じオブジェクト）。プロファイル未指定の流れは別経路を通らない
+ * - `standalone: true` の工程（通常フロー外）は残す
+ * - 未知の名前は落とす（黙って通常として動かさない）
+ */
+export function applyProfile(config: WorkflowConfig, name: string | null | undefined): WorkflowConfig {
+  if (name === null || name === undefined) {
+    return config;
+  }
+  const profile = config.profiles?.[name];
+  if (!profile) {
+    const known = Object.keys(config.profiles ?? {});
+    throw new Error(
+      `Unknown profile "${name}". workflow.yaml の profiles に定義がありません（定義済み: ${known.join(", ") || "なし"}）。`
+    );
+  }
+  const standalone = Object.fromEntries(Object.entries(config.steps).filter(([id, s]) => s.standalone && !profile.steps[id]));
+  return { ...config, steps: { ...profile.steps, ...standalone }, activeProfile: name };
 }
 
 export function getStep(config: WorkflowConfig, id: string): WorkflowStep {

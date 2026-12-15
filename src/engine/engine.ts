@@ -22,7 +22,8 @@ import {
 } from "./watchdog.js";
 import { deleteBaseline } from "./gitScope.js";
 import { describeUnfilled, unfilledHumanInputs, type UnfilledInput } from "./humanInput.js";
-import { getStep, loadWorkflow } from "./loader.js";
+import { applyProfile, getStep, loadWorkflow } from "./loader.js";
+import { parseFeaturePhases } from "./postActions.js";
 import { ASSETS_DIR, rootPaths } from "./paths.js";
 import { readState, updateState, writeState } from "./state.js";
 import { readStatus } from "./status.js";
@@ -106,7 +107,31 @@ export function initRoot(root: string, force = false): void {
  *
  * @returns 戻したファイル（root 相対）と、削除した宣言ファイル名
  */
-export function resetForNewTask(root: string, config: WorkflowConfig): { restored: string[]; discarded: string[] } {
+export function resetForNewTask(
+  root: string,
+  loaded: WorkflowConfig,
+  opts: { profile?: string | null } = {}
+): { restored: string[]; discarded: string[]; profile: string | null; entry: string } {
+  // 2026-12-15（docs/design-lite.md G）: 次のタスクのプロファイルを決めるのはここだけ。前のタスクのプロファイルは引き継がない
+  // （渡された設定が前のタスクのプロファイルで差し替え済みなら、workflow.yaml を読み直して素の設定から当て直す）。
+  // 未知のプロファイル・feature の途中は、**何も変える前に**拒否する
+  const profile = opts.profile ?? null;
+  const base = loaded.activeProfile ? loadWorkflow(root) : loaded;
+  let config: WorkflowConfig;
+  try {
+    config = applyProfile(base, profile);
+  } catch (error) {
+    throw new EngineError(`${error instanceof Error ? error.message : String(error)}（state は変えていません）`);
+  }
+  if (profile !== null) {
+    const phases = parseFeaturePhases(root);
+    if (phases !== null && phases.length > 0) {
+      throw new EngineError(
+        `プロファイル "${profile}" は単一タスク専用です。feature.md に Phase list があるので起票しませんでした（state は変えていません）。`
+      );
+    }
+  }
+  const entry = profile !== null ? config.profiles![profile].entry : DEFAULT_ENGINE_STATE.currentStep;
   const { templatesDir } = rootPaths(root);
   const abs = path.resolve(root);
   const restored: string[] = [];
@@ -129,19 +154,40 @@ export function resetForNewTask(root: string, config: WorkflowConfig): { restore
     rmSync(target, { force: true });
   }
   const prev = readState(root);
-  writeState(root, { ...DEFAULT_ENGINE_STATE, cleanReviewStreak: prev.cleanReviewStreak });
+  writeState(root, {
+    ...DEFAULT_ENGINE_STATE,
+    currentStep: entry,
+    cleanReviewStreak: prev.cleanReviewStreak,
+    ...(profile !== null ? { profile } : {})
+  });
   // 小枠B: task-planning が claude executor なら、遷移で入るときと同じ 0 バイトスタブを作る（Edit は既存ファイルしか書けない）。
   // current-status.json は上で消したので、ここで 0 バイトになる——空の JSON は json-schema が halt するので「まだ誰も宣言していない」は保たれる。
   // clipboard のときは何もしない（createOutputStubsFor が executor を見る）。記録は遷移のときと同じ stub.created
-  createOutputStubsFor(root, config, DEFAULT_ENGINE_STATE.currentStep, { via: "new-task" });
+  createOutputStubsFor(root, config, entry, { via: "new-task" });
   // 小枠A: 入るときのスナップショット（task-planning は feature.md をその場で書き換える）。遷移で入るときと同じ
-  const entry = config.steps[DEFAULT_ENGINE_STATE.currentStep];
-  if (entry) captureSnapshot(root, entry, { via: "new-task" });
-  return { restored, discarded };
+  const entryStep = config.steps[entry];
+  if (entryStep) captureSnapshot(root, entryStep, { via: "new-task" });
+  return { restored, discarded, profile, entry };
 }
 
+/**
+ * 設定を読み、進行中のタスクのプロファイル（state.json の `profile`）を当てて返す（docs/design-lite.md A・G）。
+ * プロファイル未指定なら workflow.yaml の `steps` そのまま（applyProfile は null を素通しする）。
+ * run / exec / auto / drive / next / status / resume はここで差し替えた設定を受け取るだけで、プロファイルの分岐を持たない
+ */
 export function loadConfig(root: string): WorkflowConfig {
-  return loadWorkflow(root);
+  const config = loadWorkflow(root);
+  let profile: string | null | undefined;
+  try {
+    profile = readState(root).profile;
+  } catch {
+    profile = undefined; // state.json が壊れているときの報告は、state を読む各コマンドの仕事
+  }
+  try {
+    return applyProfile(config, profile);
+  } catch (error) {
+    throw new EngineError(error instanceof Error ? error.message : String(error));
+  }
 }
 
 // Preconditions shared by `aiw run` and `aiw exec`: the workflow must be live, unblocked, and
@@ -152,6 +198,14 @@ function assertStepRunnable(state: EngineState, config: WorkflowConfig, stepId: 
   }
   if (state.pendingApproval) {
     throw new EngineError(`awaiting approval for "${state.pendingApproval}". Use "aiw approve" or "aiw reject <reason>".`);
+  }
+  // プロファイルのタスク中に、そのプロファイルに無い工程名を打った（docs/design-lite.md G）。state は変えない
+  if (config.activeProfile && !config.steps[stepId]) {
+    const own = Object.values(config.steps).filter((s) => !s.standalone).map((s) => s.id);
+    throw new EngineError(
+      `"${stepId}" はプロファイル "${config.activeProfile}" の工程ではありません（${own.join(" / ")}）。` +
+        `現在の工程は "${state.currentStep}" です（state は変えていません）。`
+    );
   }
   const step = getStep(config, stepId); // throws Engine-style on unknown; wrap:
   if (stepId !== state.currentStep) {
@@ -423,6 +477,7 @@ export type StatusView = {
   lastCompletedStep: string | null;
   role?: string;
   transitions?: string[];
+  profile?: string;
 };
 
 export function statusView(root: string, config: WorkflowConfig): StatusView {
@@ -438,7 +493,9 @@ export function statusView(root: string, config: WorkflowConfig): StatusView {
     cleanReviewStreak: state.cleanReviewStreak,
     lastCompletedStep: state.lastCompletedStep,
     role: step?.role,
-    transitions: step ? Object.keys(step.transitions) : undefined
+    transitions: step ? Object.keys(step.transitions) : undefined,
+    // 表示用。プロファイル未指定のときはキーごと無い（既存の出力と同じ形）
+    ...(state.profile ? { profile: state.profile } : {})
   };
 }
 

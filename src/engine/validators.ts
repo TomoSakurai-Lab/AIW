@@ -17,7 +17,7 @@ import type { ValidatorRef, WorkflowConfig } from "./types.js";
 
 export type Violation = {
   type: ValidatorRef["type"];
-  onViolation: "report" | "halt";
+  onViolation: ValidatorRef["onViolation"];
   message: string;
 };
 
@@ -61,7 +61,8 @@ const ORDER: Record<ValidatorRef["type"], number> = {
   "command-exit-code": 4,
   "consumer-presence": 4,
   "measurement-completeness": 4,
-  "request-mapping": 2 // 見出しの契約（artifact-contract）の後に、表の完全性
+  "request-mapping": 2, // 見出しの契約（artifact-contract）の後に、表の完全性
+  "change-limit": 3 // 宣言・変更の件数。diff-scope と同じ段（見出しの契約の後）
 };
 
 // Validators that are declared in workflow.yaml but deliberately not executed yet. They are NOT
@@ -245,6 +246,8 @@ function runOne(root: string, config: WorkflowConfig, v: ValidatorRef, ctx?: Val
     }
     case "diff-scope":
       return runDiffScope(root, config, v, ctx);
+    case "change-limit":
+      return runChangeLimit(root, config, v, ctx);
     case "verify-local":
       return runVerifyLocalValidator(root, config, v);
     case "consumer-presence":
@@ -473,6 +476,76 @@ function unavailable(v: ValidatorRef, reason: string, repoRoot: string | null): 
   return v.onViolation === "halt" ? failed(message) : skipped(reason, message);
 }
 
+/** 宣言源のファイルから、変更してよいファイルを宣言している節を決める（diff-scope / change-limit / 承認画面の要約が共有する） */
+export function declarationSection(source: string | undefined): string {
+  return source === "current-review.md" ? "### Files To Modify" : "## Modify";
+}
+
+/**
+ * change-limit（2026-12-15・docs/design-lite.md F）: 変更ファイル数の上限。
+ *
+ * - 上限は validator の `max`、無ければ進行中のプロファイルの `limits.maxChangedFiles`。**どちらも無ければ skipped**
+ *   （上限が設定されていないことを「上限内だった」と同じ表示にしない）
+ * - `count: declared` — `declaredFilesFrom` の宣言節の件数（ファイル + ディレクトリ宣言 + 解決できなかった宣言）
+ * - `count: changed`  — baseline からの実際の変更数。**数え方は diff-scope と同じ**（同じ baseline・同じ除外）。
+ *   baseline がこの工程のものでなければ数えられないので skipped（diff-scope の report 宣言と同じ倒し方）
+ * - 違反は `onViolation: ask` で宣言する想定（人の番として止める）。この関数は数えるだけで、止め方は宣言が決める
+ */
+function runChangeLimit(root: string, config: WorkflowConfig, v: ValidatorRef, ctx?: ValidationContext): RunOne {
+  const profileMax = config.activeProfile ? config.profiles?.[config.activeProfile]?.limits?.maxChangedFiles : undefined;
+  const max = typeof v.max === "number" ? v.max : profileMax;
+  if (typeof max !== "number") {
+    return skipped("no limit configured", "change-limit skipped: 上限（max / プロファイルの limits.maxChangedFiles）が設定されていない");
+  }
+  const mode = v.count ?? "declared";
+  if (mode === "declared") {
+    const source = v.declaredFilesFrom ?? "context-package.md";
+    const section = declarationSection(source);
+    const file = abs(root, source);
+    if (!existsSync(file)) {
+      return failed(`change-limit: 宣言源 ${source} が無いので件数を数えられない`, source);
+    }
+    const declared = parseDeclaredFiles(readFileSync(file, "utf8"), section);
+    if (!declared.ok) {
+      return failed(`change-limit: ${source} に "${section}" が無いので件数を数えられない`, source);
+    }
+    const n = declared.files.length + declared.dirPrefixes.length + declared.unresolved.length;
+    const dirNote = declared.dirPrefixes.length > 0 ? `（うちディレクトリ宣言 ${declared.dirPrefixes.length} 件は 1 件と数えた）` : "";
+    const detail = { count: n, max, mode, source };
+    return n <= max
+      ? { status: "passed", message: `宣言 ${n} 件 <= 上限 ${max}（${source} の ${section}）${dirNote}`, target: source, detail }
+      : failed(`上限超過: 宣言 ${n} 件 > 上限 ${max}（${source} の ${section}）${dirNote}`, source, detail);
+  }
+  // changed
+  if (!ctx) {
+    return skipped("no validation context", "change-limit skipped: パイプラインの外から呼ばれたので baseline と照合できない");
+  }
+  const resolved = resolveCheckRepoRoot(root, config);
+  if (!resolved.ok) {
+    return skipped("checkRepoRoot unresolved", `change-limit skipped: checkRepoRoot を解決できない（${resolved.reason}）`);
+  }
+  const baseline = readBaseline(root);
+  if (!baseline || baseline.capturedFor.step !== ctx.stepId || baseline.capturedFor.fixAttempts !== ctx.fixAttempts) {
+    return skipped("no baseline for this step", "change-limit skipped: この工程の baseline が無いので実際の変更数を数えられない");
+  }
+  let current;
+  try {
+    current = readRepoState(resolved.repoRoot);
+  } catch (error) {
+    return skipped("git failed", `change-limit skipped: git failed: ${(error as Error).message}`);
+  }
+  const exclude = config.settings.diffScope?.exclude ?? [];
+  const changed = compareToBaseline(baseline, current).changed.filter((c) => !isExcluded(c.path, exclude));
+  const detail = { count: changed.length, max, mode, files: changed.map((c) => c.path) };
+  return changed.length <= max
+    ? { status: "passed", message: `変更 ${changed.length} 件 <= 上限 ${max}; ${scopeSuffix(resolved.repoRoot)}`, detail }
+    : failed(
+        `上限超過: 変更 ${changed.length} 件 > 上限 ${max}（${changed.map((c) => c.path).join(", ")}）; ${scopeSuffix(resolved.repoRoot)}`,
+        undefined,
+        detail
+      );
+}
+
 function isExcluded(target: string, patterns: string[]): boolean {
   return patterns.some((raw) => {
     const p = raw.split("\\").join("/");
@@ -508,7 +581,7 @@ function runDiffScope(root: string, config: WorkflowConfig, v: ValidatorRef, ctx
   }
 
   const source = v.declaredFilesFrom;
-  const section = source === "current-review.md" ? "### Files To Modify" : "## Modify";
+  const section = declarationSection(source);
   const sourceFile = abs(root, source ?? "context-package.md");
   if (!existsSync(sourceFile)) {
     return unavailable(v, `declaration source ${source} does not exist`, repoRoot);

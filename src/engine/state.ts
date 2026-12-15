@@ -28,6 +28,10 @@ export function writeState(root: string, state: EngineState): void {
   const { stateFile } = rootPaths(root);
   mkdirSync(path.dirname(stateFile), { recursive: true });
   const next = { ...state, updatedAt: new Date().toISOString() };
+  // プロファイル未指定（null / 未定義）のときはキーごと書かない——既存の state.json と同じ形を保つ（docs/design-lite.md G）
+  if (next.profile === null || next.profile === undefined) {
+    delete next.profile;
+  }
   const tmp = `${stateFile}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
   renameSync(tmp, stateFile);

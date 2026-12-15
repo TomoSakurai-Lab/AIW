@@ -27,6 +27,7 @@ import { resolveRoot, rootPaths, RUNTIME_DIR_NAME } from "./engine/paths.js";
 import { appendEvent } from "./engine/eventLog.js";
 import { readBaseline, recaptureBaseline, resolveCheckRepoRoot } from "./engine/gitScope.js";
 import { buildObserved } from "./engine/observed.js";
+import { backlogInboxCount } from "./engine/postActions.js";
 import { buildSummary, formatSummary } from "./engine/summary.js";
 import { suggestAuditOnModelChange } from "./engine/audit.js";
 import { buildBriefing, formatBriefing } from "./engine/briefing.js";
@@ -91,6 +92,11 @@ function printOutcome(outcome: PipelineOutcome): void {
       break;
     case "awaiting-approval":
       console.log(`awaiting approval: step "${outcome.step}". Use "aiw approve" or "aiw reject <reason>".`);
+      // onViolation: ask の違反で止まった理由（承認すると、これを承知して通すことになる）
+      for (const a of outcome.asked ?? []) {
+        console.log(`⏸ 確認が要る違反 [${a.type}]: ${a.message}`);
+        console.log(`  続けるなら aiw approve / やり直すなら aiw reject <理由> / 起票し直すなら aiw new-task`);
+      }
       printNotice(outcome.notice);
       // 小枠A: 承認の判断材料（知識の差分の要約・異常候補が先頭）
       if (outcome.knowledgeDiff) console.log(`knowledge diff: ${outcome.knowledgeDiff.line}  (${outcome.knowledgeDiff.report})`);
@@ -581,10 +587,25 @@ async function baselineCaptureCmd(): Promise<void> {
 // `aiw new-task`: reset to a fresh Task Planning start for the next single task. Clears the human
 // input (user-task.md) and the working docs (current-*) back to templates, and rewinds state.
 // cleanReviewStreak is preserved (audit cadence spans tasks).
-function engineNewTaskCmd(): void {
+function engineNewTaskCmd(opts: { profile?: string; lite?: boolean } = {}): void {
   const root = engineRoot();
-  const { restored, discarded } = resetForNewTask(root, loadConfig(root));
-  console.log(`new task ready: state reset to "task-planning".`);
+  // `--lite` は `--profile lite` の別名（docs/design-lite.md 決定ログ 6）。名前を知っているのは CLI のこの 1 行だけで、エンジンは持たない
+  if (opts.lite && opts.profile && opts.profile !== "lite") {
+    throw new EngineError(`--lite と --profile ${opts.profile} は同時に指定できません。`);
+  }
+  const profileName = opts.lite ? "lite" : (opts.profile ?? null);
+  const { restored, discarded, profile, entry } = resetForNewTask(root, loadConfig(root), { profile: profileName });
+  console.log(`new task ready: state reset to "${entry}"${profile ? ` [profile: ${profile}]` : ""}.`);
+  const inbox = backlogInboxCount(root);
+  if (inbox > 0) {
+    console.log(`  backlog-inbox.md: 未転記 ${inbox} 件（通常タスクの reflection が backlog.md へ取り込みます）`);
+  }
+  if (profile) {
+    console.log(`→ write the request into user-task.md, then run \`aiw drive\` / \`aiw auto\` (or produce "${entry}" outputs and \`aiw run ${entry}\`).`);
+    console.log(`  戻した: ${restored.join(", ") || "(なし)"}`);
+    console.log(`  消した: ${discarded.join(", ") || "(なし)"}`);
+    return;
+  }
   console.log(`  戻した: ${restored.join(", ") || "(なし)"}`);
   // ⚠️ **削除したものを黙らせない。** 特に current-status.json は「テンプレートへ戻す」ではなく
   // 「消す」扱いなので、消えたことが見えないと次の halt の理由が読めなくなる。
@@ -732,7 +753,9 @@ program
 program
   .command("new-task")
   .description('Reset to a fresh Task Planning start (clears user-task.md + current-* to templates)')
-  .action(() => engineNewTaskCmd());
+  .option("--profile <name>", "start the task with a profile defined in workflow.yaml `profiles` (起票時に人が指定する。途中では切り替えない)")
+  .option("--lite", "alias of --profile lite")
+  .action((opts: { profile?: string; lite?: boolean }) => engineNewTaskCmd(opts));
 
 // `aiw pr`（2026-10-20・docs/design-pr.md）: archive の成果物から説明文を作り、Azure DevOps に **draft** PR を作る / 説明文を更新する。
 // state.json は読まず変えない。PAT は env AZURE_DEVOPS_PAT からのみ。公開（draft の解除）は人間の操作。
@@ -818,9 +841,11 @@ async function runShellCommand(command: string, args: string[]): Promise<void> {
     case "prompt":
       await enginePromptCmd(args[0]);
       return;
-    case "new-task":
-      engineNewTaskCmd();
+    case "new-task": {
+      const at = args.indexOf("--profile");
+      engineNewTaskCmd({ lite: args.includes("--lite"), profile: at >= 0 ? args[at + 1] : undefined });
       return;
+    }
     case "drive":
       console.log("`drive` は shell 外で `aiw drive` として実行してください（対話ループのため）。");
       return;

@@ -8,7 +8,7 @@ import { evaluateRetry, isRetryEntry } from "./retry.js";
 import { readState, writeState } from "./state.js";
 import { captureSnapshot, writeKnowledgeDiff, type KnowledgeDiffSummary } from "./knowledgeSnapshot.js";
 import { readStatus } from "./status.js";
-import type { EngineState, HaltedReason, PendingTransition, Status, WorkflowConfig } from "./types.js";
+import type { EngineState, HaltedReason, PendingTransition, Status, WorkflowConfig, WorkflowStep } from "./types.js";
 import { runValidators, type ValidationOutcome } from "./validators.js";
 import { versionInfo } from "./versions.js";
 
@@ -22,7 +22,14 @@ export type ValidationNotice = {
 
 export type PipelineOutcome =
   | { kind: "transitioned"; from: string; to: string; result: string; isRetry: boolean; notice?: ValidationNotice; knowledgeDiff?: KnowledgeDiffSummary }
-  | { kind: "awaiting-approval"; step: string; notice?: ValidationNotice; knowledgeDiff?: KnowledgeDiffSummary }
+  | {
+      kind: "awaiting-approval";
+      step: string;
+      notice?: ValidationNotice;
+      knowledgeDiff?: KnowledgeDiffSummary;
+      /** `onViolation: ask` の違反で承認待ちになった理由（表示用）。無ければキーごと無い */
+      asked?: Array<{ type: string; message: string }>;
+    }
   | { kind: "halted"; step: string; reason: HaltedReason; message: string; detail?: Record<string, unknown> }
   | { kind: "rerun"; step: string }
   | { kind: "nothing"; message: string };
@@ -38,7 +45,8 @@ export type CompletionOptions = {
 // that never ran. Returns undefined when there is nothing to warn about.
 function buildNotice(validation: ValidationOutcome): ValidationNotice | undefined {
   const reported = validation.violations
-    .filter((v) => v.onViolation === "report")
+    // ask の違反も「止めずに通したもの」として並べる（承認の後の遷移の行で、何を承知して通したかが見える）
+    .filter((v) => v.onViolation === "report" || v.onViolation === "ask")
     .map((v) => ({ type: v.type, message: v.message }));
   const skipped = validation.results
     .filter((r) => r.status === "skipped")
@@ -289,6 +297,25 @@ function writeVerifyLocalReport(root: string, validation: ValidationOutcome): vo
   writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
 }
 
+/**
+ * その遷移で走らせる postActions（docs/design-lite.md E）: 工程の postActions → その結果の遷移の postActions。
+ * 遷移に書いていなければ工程のものだけ（今までと同じ並び）。**完了処理と resume が同じこの関数で並びを決める**
+ * （resume は pending.result から再構成するので、並びを 2 箇所に持たない）
+ */
+export function postActionNames(step: WorkflowStep, result: string): string[] {
+  return [...(step.postActions ?? []), ...(step.transitions[result]?.postActions ?? [])];
+}
+
+/**
+ * タスクの境界の印（docs/design-lite.md A）。Event Log の窓（observed.ts）は、今まで「reflection からの遷移」を境界にしていた。
+ * reflection を持たないプロファイルでも境界が決まるように、**遷移の postActions としてタスクを退避した遷移**に印を付ける。
+ * 工程の postActions で退避する既存の流れ（reflection）には付けない——イベントの形を変えず、既存の境界の規則がそのまま効く
+ */
+function taskBoundaryField(step: WorkflowStep, names: string[]): { taskBoundary?: true } {
+  const own = step.postActions ?? [];
+  return names.includes("archiveArtifacts") && !own.includes("archiveArtifacts") ? { taskBoundary: true } : {};
+}
+
 function haltState(root: string, base: EngineState, reason: HaltedReason, keepPending = false): void {
   writeState(root, {
     ...base,
@@ -415,10 +442,24 @@ export function processCompletion(
   }
 
   // 6: approval (timing: after). Block here until approve/reject.
-  if (step.approval?.required && step.approval.timing === "after" && !opts.approvalGranted) {
+  //
+  // 2026-12-15（docs/design-lite.md F・H・I）: 承認待ちになる理由は 2 つ。どちらも**宣言が無ければ今までと同じ**。
+  //  - 工程のゲート。`approval.onResults` があれば、その結果のときだけ（無ければ全結果）
+  //  - `onViolation: ask` の違反。工程にゲートの宣言が無くても、人が承知するまで先へ進めない
+  const gated =
+    step.approval?.required === true &&
+    step.approval.timing === "after" &&
+    (step.approval.onResults === undefined || step.approval.onResults.includes(status.result));
+  const asked = validation.violations.filter((v) => v.onViolation === "ask").map((v) => ({ type: v.type, message: v.message }));
+  if ((gated || asked.length > 0) && !opts.approvalGranted) {
     writeState(root, { ...state, status: "awaiting-approval", pendingApproval: stepId });
-    appendEvent(root, "step.completed", { ...logBase, result: status.result, awaitingApproval: true });
-    return { kind: "awaiting-approval", step: stepId, notice, knowledgeDiff };
+    appendEvent(root, "step.completed", {
+      ...logBase,
+      result: status.result,
+      awaitingApproval: true,
+      ...(asked.length > 0 ? { asked } : {})
+    });
+    return { kind: "awaiting-approval", step: stepId, notice, knowledgeDiff, ...(asked.length > 0 ? { asked } : {}) };
   }
 
   // 7: destination + retry (§7.6). Increment happens here, on confirmed entry to a retry step.
@@ -463,7 +504,7 @@ export function processCompletion(
 
   // 8: postActions (idempotent, checkpointed for resume). Never runs before 2–5 pass.
   const registry = opts.postActions ?? defaultPostActions;
-  const names = step.postActions ?? [];
+  const names = postActionNames(step, status.result);
   if (names.length > 0) {
     const pending: PendingTransition = {
       from: stepId,
@@ -498,7 +539,15 @@ export function processCompletion(
 
   // 10: log.
   appendEvent(root, "step.completed", { ...logBase, result: status.result, fixAttempts: draft.fixAttempts, isRetry });
-  appendEvent(root, "transition", { ...logBase, from: stepId, to: destId, result: status.result, isRetry, fixAttempts: draft.fixAttempts });
+  appendEvent(root, "transition", {
+    ...logBase,
+    from: stepId,
+    to: destId,
+    result: status.result,
+    isRetry,
+    fixAttempts: draft.fixAttempts,
+    ...taskBoundaryField(step, names)
+  });
   return { kind: "transitioned", from: stepId, to: destId, result: status.result, isRetry, notice, knowledgeDiff };
 }
 
@@ -574,7 +623,8 @@ export function resume(root: string, config: WorkflowConfig, opts: CompletionOpt
     const registry = opts.postActions ?? defaultPostActions;
     const vinfo = versionInfo(root, config, pending.from);
     const logBase = { featureId: state.featureId, taskId: state.taskId, step: pending.from, fixAttempts: draft.fixAttempts, ...vinfo };
-    const failure = runPostActions(root, registry, step.postActions ?? [], ctx, pending, draft, logBase);
+    const resumedNames = postActionNames(step, pending.result);
+    const failure = runPostActions(root, registry, resumedNames, ctx, pending, draft, logBase);
     if (failure) {
       return failure;
     }
@@ -583,7 +633,14 @@ export function resume(root: string, config: WorkflowConfig, opts: CompletionOpt
     createOutputStubsFor(root, config, pending.to, logBase);
     captureSnapshotFor(root, config, pending.to, logBase); // 小枠A
     appendEvent(root, "step.completed", { ...logBase, result: pending.result, isRetry: pending.isRetry, resumed: true });
-    appendEvent(root, "transition", { ...logBase, from: pending.from, to: pending.to, result: pending.result, isRetry: pending.isRetry });
+    appendEvent(root, "transition", {
+      ...logBase,
+      from: pending.from,
+      to: pending.to,
+      result: pending.result,
+      isRetry: pending.isRetry,
+      ...taskBoundaryField(step, resumedNames)
+    });
     return { kind: "transitioned", from: pending.from, to: pending.to, result: pending.result, isRetry: pending.isRetry };
   }
 

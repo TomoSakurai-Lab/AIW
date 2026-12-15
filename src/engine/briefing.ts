@@ -26,7 +26,10 @@
 // 鮮度も同じで、依頼ファイルが無ければ `null`（判定不能）。0 や false へ潰さない。
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { parseDeclaredFiles } from "./declaredFiles.js";
+import { currentTaskWindow, readEventLog } from "./observed.js";
 import { countListItems, extractSection } from "./sections.js";
+import { declarationSection } from "./validators.js";
 import { readStatus } from "./status.js";
 import type { ArtifactDef, WorkflowConfig } from "./types.js";
 
@@ -74,6 +77,27 @@ export type ApprovalBriefing = {
   freshness: Freshness[];
   /** markdown-sections 契約を持つ成果物の見出し別件数 */
   outlines: Outline[];
+  /**
+   * 人が見ずに通った工程の要約（2026-12-15・docs/design-lite.md I）。**無ければキーごと無い**——
+   * 出すのは `approval.onResults` を持つゲートと、`onViolation: ask` の違反で止まったときだけ（通常のゲートの表示は変えない）
+   */
+  unattended?: UnattendedSummary;
+};
+
+export type UnattendedSummary = {
+  profile: string | null;
+  /** このタスクで、ここまでに人が承認したゲートが無い（= これが最初の承認） */
+  firstApproval: boolean;
+  /** 通ってきた工程と結果（Event Log の現在のタスクの窓から）。最後の要素が今のゲートの工程 */
+  path: Array<{ step: string; result: string }>;
+  /** 修正（retryPolicy を持つ工程）へ入った回数と上限。そういう工程が無ければ null */
+  fix: { runs: number; cap: number; scopeFile: string | null; scopeSection: string | null; scopeFiles: string[] | null } | null;
+  /** `ask` の違反（承認すると、これを承知して通すことになる） */
+  asked: Array<{ type: string; message: string }>;
+  /** 通ってきた工程の validator のうち passed でなかったもの（工程ごとに最後の検証） */
+  notPassed: Array<{ step: string; type: string; status: string }>;
+  /** 却下したときの扱い（工程の宣言。宣言が無ければ rerun） */
+  onReject: "rerun" | "halt";
 };
 
 function mtimeOf(file: string): number | null {
@@ -149,7 +173,110 @@ export function buildBriefing(root: string, config: WorkflowConfig, stepId: stri
     });
   }
 
-  return { step: stepId, declared, requestMtimeMs, freshness, outlines };
+  const unattended = buildUnattended(root, config, stepId, declared?.result ?? null);
+  return { step: stepId, declared, requestMtimeMs, freshness, outlines, ...(unattended ? { unattended } : {}) };
+}
+
+/** 表示だけ。Event Log と宣言から事実を集める（判定には使わない）。出す条件に当たらなければ null */
+function buildUnattended(root: string, config: WorkflowConfig, stepId: string, result: string | null): UnattendedSummary | null {
+  const step = config.steps[stepId];
+  const records = readEventLog(root);
+  const window = Array.isArray(records) ? currentTaskWindow(records) : [];
+  // この工程の、最後の「承認待ちで止まった」記録に ask の違反が載っている
+  let asked: UnattendedSummary["asked"] = [];
+  for (let i = window.length - 1; i >= 0; i--) {
+    const r = window[i];
+    if (r.event === "step.completed" && r.step === stepId && r.awaitingApproval === true) {
+      asked = Array.isArray(r.asked) ? (r.asked as UnattendedSummary["asked"]) : [];
+      break;
+    }
+  }
+  if (!step || (step.approval?.onResults === undefined && asked.length === 0)) {
+    return null;
+  }
+  const transitions = window.filter((r) => r.event === "transition");
+  const trail: UnattendedSummary["path"] = [
+    ...transitions.map((r) => ({ step: String(r.from ?? ""), result: String(r.result ?? "") })),
+    { step: stepId, result: result ?? "?" }
+  ];
+  const retryStep = Object.values(config.steps).find((s) => s.retryPolicy);
+  let fix: UnattendedSummary["fix"] = null;
+  if (retryStep) {
+    const runs = transitions.filter((r) => r.to === retryStep.id).length;
+    const scopeFile = retryStep.validators?.find((v) => v.type === "diff-scope")?.declaredFilesFrom ?? null;
+    let scopeSection: string | null = null;
+    let scopeFiles: string[] | null = null;
+    if (runs > 0 && scopeFile) {
+      scopeSection = declarationSection(scopeFile);
+      try {
+        const declared = parseDeclaredFiles(readFileSync(path0(root, scopeFile), "utf8"), scopeSection);
+        scopeFiles = declared.ok ? [...declared.files, ...declared.dirPrefixes, ...declared.unresolved] : null;
+      } catch {
+        scopeFiles = null; // 読めないことは件数 0 と区別する（表示は「読めない」）
+      }
+    }
+    fix = { runs, cap: retryStep.retryPolicy!.maxRetries + 1, scopeFile, scopeSection, scopeFiles };
+  }
+  const lastValidation = new Map<string, Array<{ type?: string; status?: string }>>();
+  for (const r of window) {
+    if (r.event === "validation.completed" && Array.isArray(r.results)) {
+      lastValidation.set(String(r.step ?? ""), r.results as Array<{ type?: string; status?: string }>);
+    }
+  }
+  const notPassed: UnattendedSummary["notPassed"] = [];
+  for (const [s, results] of lastValidation) {
+    for (const v of results) {
+      if (v.status !== "passed") notPassed.push({ step: s, type: String(v.type ?? "?"), status: String(v.status ?? "?") });
+    }
+  }
+  return {
+    profile: config.activeProfile ?? null,
+    firstApproval: !window.some((r) => r.event === "approval.granted"),
+    path: trail,
+    fix,
+    asked,
+    notPassed,
+    onReject: step.approval?.onReject ?? "rerun"
+  };
+}
+
+function path0(root: string, rel: string): string {
+  return path.join(path.resolve(root), rel);
+}
+
+function formatUnattended(u: UnattendedSummary): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `人が見ずに通った工程${u.profile ? `（プロファイル ${u.profile}）` : ""}${u.firstApproval ? " — このタスクで最初の承認です" : ""}`
+  );
+  lines.push(`  ${u.path.map((p) => `${p.step}(${p.result})`).join(" → ")}`);
+  for (const a of u.asked) {
+    lines.push(`  ⚠ 確認が要る違反 [${a.type}]: ${a.message}`);
+  }
+  if (u.fix) {
+    if (u.fix.runs === 0) {
+      lines.push(`  修正: 走っていない（上限 ${u.fix.cap}）`);
+    } else {
+      lines.push(`  修正: ${u.fix.runs} 回走った（上限 ${u.fix.cap}）— 修正範囲を人は承認していません`);
+      if (u.fix.scopeFiles === null) {
+        lines.push(`  修正範囲（${u.fix.scopeFile ?? "?"} の ${u.fix.scopeSection ?? "?"}）: 読めない`);
+      } else {
+        lines.push(`  修正範囲（${u.fix.scopeFile} の ${u.fix.scopeSection}）: ${u.fix.scopeFiles.length} 件`);
+        for (const f of u.fix.scopeFiles) lines.push(`    - ${f}`);
+      }
+    }
+  }
+  lines.push(
+    u.notPassed.length === 0
+      ? `  検証: 通ってきた工程の validator はすべて passed`
+      : `  検証で passed でなかったもの: ${u.notPassed.map((v) => `${v.step}/${v.type}=${v.status}`).join(", ")}`
+  );
+  lines.push(
+    u.onReject === "halt"
+      ? `  却下すると、ここで止まり人に渡ります（やり直す工程はありません）`
+      : `  却下すると、この工程をやり直します`
+  );
+  return lines;
 }
 
 function stamp(mtimeMs: number | null): string {
@@ -163,6 +290,10 @@ function stamp(mtimeMs: number | null): string {
 
 export function formatBriefing(b: ApprovalBriefing): string {
   const lines: string[] = [`承認ゲート "${b.step}" の判断材料`, ""];
+  // 人が見ずに通った工程は、宣言より先に出す（何を承認することになるのかを、成果物を読む前に知る）
+  if (b.unattended) {
+    lines.push(...formatUnattended(b.unattended), "");
+  }
 
   if (b.declared) {
     lines.push(`宣言 (current-status.json)`);

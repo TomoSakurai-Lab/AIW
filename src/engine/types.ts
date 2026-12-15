@@ -30,11 +30,25 @@ export type ValidatorType =
   | "consumer-presence"
   | "measurement-completeness"
   // 小枠B（2026-10-19）: task-planning の整形契約。依頼の対応表の完全性（src/engine/requestMapping.ts）
-  | "request-mapping";
+  | "request-mapping"
+  // 2026-12-15（docs/design-lite.md F）: 変更ファイル数の上限。宣言数（count: declared）か baseline からの実際の変更数（count: changed）
+  | "change-limit";
+
+/**
+ * `onViolation: ask` を宣言してよい validator の種類（docs/design-lite.md F・不変条件 4）。**ここが唯一の正本。**
+ *
+ * `ask` は「止めるが、人が承認すれば通る」。既存の `halt` を `ask` に書き換えると安全網が承認 1 つで抜けるので、
+ * 表に無い種類へ `ask` を書いた設定はローダーが落とす（プロファイルの上書きでも同じ）。
+ * ⚠️ **既存の validator をここへ足さない。** 足してよいのは、追加時点で `ask` として設計したものだけ。
+ */
+export const ASK_ALLOWED_VALIDATORS: readonly ValidatorType[] = ["change-limit"];
 
 export type ValidatorRef = {
   type: ValidatorType;
-  onViolation: "report" | "halt";
+  /** `ask`（2026-12-15）: 違反したら halt せず、その工程を人の承認待ちにする。宣言できる種類は ASK_ALLOWED_VALIDATORS だけ */
+  onViolation: "report" | "halt" | "ask";
+  /** change-limit: 何を数えるか。declared = declaredFilesFrom の宣言数 / changed = baseline からの実際の変更数 */
+  count?: "declared" | "changed";
   // type-specific fields
   targets?: string[]; // file-exists
   target?: string; // json-schema / artifact-contract / token-range
@@ -79,10 +93,32 @@ export type ApprovalPolicy = {
   timeoutHours?: number;
   onTimeout?: "pause";
   onReject: "rerun" | "halt";
+  /**
+   * 2026-12-15（docs/design-lite.md H・I）: この結果のときだけ承認待ちにする。**書かなければ今までどおり（全結果でゲート）**。
+   * 例: 完了へ向かう結果でだけ人が見る / 人の判断が要る結果でだけ止まる
+   */
+  onResults?: string[];
 };
 
 export type Transition = {
   next: string;
+  /**
+   * 2026-12-15（docs/design-lite.md E）: この遷移のときだけ走らせる postActions。工程の postActions の後に続けて走る。
+   * チェックポイント（pendingTransition）と resume は工程の postActions と同じ仕組みに乗る
+   */
+  postActions?: string[];
+};
+
+/**
+ * プロファイル（2026-12-15・docs/design-lite.md A）。工程の並びを差し替える名前つきの定義。
+ * **エンジンは名前を持たない**: `state.json` の `profile` が指す定義を読み、`steps` を差し替えるだけ（loader.ts の applyProfile）。
+ */
+export type ProfileDef = {
+  /** `aiw new-task --profile <name>` が始める工程 */
+  entry: string;
+  limits?: { maxChangedFiles?: number };
+  /** `from:` と `extraValidators:` を解決済みの工程 */
+  steps: Record<string, WorkflowStep>;
 };
 
 // 成果物の作り手(§M0.4)。role が「誰の仕事か」なのに対し、executor は「どう起動するか」。
@@ -285,6 +321,10 @@ export type WorkflowConfig = {
   versions?: Record<string, unknown>;
   artifacts: Record<string, ArtifactDef>;
   steps: Record<string, WorkflowStep>;
+  /** 定義されたプロファイル。無ければキーごと無い */
+  profiles?: Record<string, ProfileDef>;
+  /** applyProfile が差し替えた設定にだけ付く。付いていない設定は workflow.yaml の `steps` そのまま */
+  activeProfile?: string;
   auditPolicy?: Record<string, unknown>;
   /** ローダーが集めた設定の deprecation（旧キーの読み替え・削除済みキー）。CLI が表示する。
    *  無ければキーごと無い。 */
@@ -347,6 +387,12 @@ export type EngineState = {
   updatedAt: string | null;
   // resume bookkeeping (non-§6.11, engine-internal)
   pendingTransition: PendingTransition | null;
+  /**
+   * 2026-12-15（docs/design-lite.md G）: このタスクのプロファイル。書くのは `aiw new-task --profile <name>` だけ。
+   * ⚠️ **DEFAULT_ENGINE_STATE には入れない / null のときは state.json にキーを書かない**（state.ts）。
+   * プロファイル未指定の state.json を、今までとバイト単位で同じ形に保つため
+   */
+  profile?: string | null;
 };
 
 export const DEFAULT_ENGINE_STATE: EngineState = {
