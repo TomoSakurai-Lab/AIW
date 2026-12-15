@@ -99,7 +99,7 @@ export function deriveFromRemote(remoteUrl: string): DerivedRemote | null {
   const project = dec(parts[gitAt - 1]);
   const prefix = parts.slice(0, gitAt - 1).map(dec);
   const host = parsed.host.toLowerCase();
-  // 利用者名（`exampleuser@`）は捨てる。URL に資格情報を残さない
+  // 利用者名（`<user>@`）は捨てる。URL に資格情報を残さない
   if (host === "dev.azure.com") {
     if (prefix.length < 1) return null;
     return { organizationUrl: `https://dev.azure.com/${prefix[0]}`, project, repository };
