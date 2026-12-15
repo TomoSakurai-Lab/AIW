@@ -32,6 +32,7 @@ AI がやると二重処理になる。
 
 1. `context.md` / `learnings.md` を更新する（判定基準は Project Instructions）。⚠️ **`context.md` に節を足した / 節の意味を変えたら、冒頭の `## 索引` にも同じ行を足す。**読み手（research）は索引しか見ないので、**本文にだけ書いた知識は次のタスクに届かない**
 2. `current-review.md` の `## Backlog` を `backlog.md` へ転記する（書式は Project Instructions）
+2a. `backlog-inbox.md` があり塊（`## ` 見出し）が残っていれば、同じ書式で `backlog.md` へ転記する（軽量プロファイルのタスクが残した未転記分。無ければ何もしない）。**`backlog-inbox.md` は書き換えない**——承認の後にエンジンが消す
 2b. **fix が見送った Fix Scope の Major を `backlog.md` へ積む**（下記）
 3. **`research-findings.md` を消し込む**（下記・必須）
 4. `research/` に後続タスクで参照される調査メモがあれば更新する。なければ触らない。

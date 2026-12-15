@@ -55,7 +55,8 @@ defaults:
 # --------------------------------------------------------
 # 変更対象ごとにバージョンを持ち、Event Log に使用バージョンを記録する。
 versions:
-  workflow: 8                  # 2026-11-06: task-planning の user-task.md に humanInput: true（テンプレートのままなら claude / codex を起動しない・BL-392）。clipboard は不変
+  workflow: 9                  # 2026-12-15: profiles（lite）を追加・reflection の inputs に backlog-inbox.md・postActions に clearBacklogInbox。それ以外の通常の工程・検査・ゲートは不変。executor は clipboard のまま
+                               # v8 2026-11-06:task-planning の user-task.md に humanInput: true（テンプレートのままなら claude / codex を起動しない・BL-392）。clipboard は不変
                                # v7 2026-10-19: reflection に承認ゲート・discardSnapshots・task-metadata の json-schema（小枠A）。executor は clipboard のまま
                                # v6 2026-10-19: task-planning に Skill と request-mapping validator・feature.md の stub（小枠B）。executor は clipboard のまま
                                # v5: （注記なし）
@@ -68,6 +69,7 @@ versions:
     reviewAudit: 2            # リネーム（.ai-workflow2→.ai-workflow）。パス表記のみ・意味は不変
     improveCheck: 7           # improve-check の判定範囲へ Fix Scope の Major を追加
     reflection: 8             # リネーム（.ai-workflow2→.ai-workflow）。パス表記のみ・意味は不変
+    plan: 1                   # 2026-12-15: 新設（軽量プロファイルの計画工程。キーは工程 ID そのもの）
   templates:
     currentTask: 3              # 2026-10-19: R / O / AC の ID・## Request Mapping・### Added Requirements（小枠B）
     currentResult: 2           # M1: 検証パッケージ化
@@ -84,7 +86,8 @@ versions:
     fix: 9                    # 2026-10-23: 画面を変えたら after スクショを同じ名前で撮り直す（aiw pr 用・判定に使わない）（v8 2026-10-20: 再実行は落ちた spec だけ・e2e のフル実行は codex-prompt の指定に従う（v7 2026-10-06: 同上（v6 2026-10-05: 検証の段階制にコマンドの上限の扱い・BL-241）））
     review: 10                  # 2026-10-23: スクショの撮影を取り下げ（implementation / fix へ移した）（v9 2026-10-20: 画面の after スクショ（env で出力先を受ける spec に限り runs/<Task ID>/screenshots/ へ・判定に使わない・aiw pr が添付）（v8 2026-10-19: Specification Coverage Audit に「G へ写された行に要求らしき文が落ちていないか」の1句（小枠B）（v7 2026-10-06: 逆向きの網（[要回答] の過剰を research起因（過剰）として Minor で指摘・分類語彙は増やさない）と既定採用の確認（v6: `### Files To Modify` に 1 行 1 パス））））
     improve-check: 3          # improve-check の判定範囲へ Fix Scope の Major を追加
-    reflection: 8             # 2026-10-20: 手順6に「feature-continue なら nextPhaseId を必ず書く（Current phase の次）」（halt 11 件中 9 件・BL-291）（v7 2026-10-19: research/ の新しいメモは作らず learnings.md に「メモ候補」として書く（小枠A: Edit は新規ファイルを作れない）（v6 2026-10-06: 既定採用（ゲート②承認）は「実装時に決定された」と同じ扱い（v5: context.md の索引を同時に更新する）））
+    plan: 1                   # 2026-12-15: 新設（軽量プロファイル: 依頼の整形 + 変更ファイルとその隣までの調査 + review が読む 3 節を current-task.md の末尾に）
+    reflection: 9             # 2026-12-15: 手順2a（backlog-inbox.md の未転記分を backlog.md へ取り込む。消すのは承認後のエンジン）（v8 2026-10-20: 手順6に「feature-continue なら nextPhaseId を必ず書く（Current phase の次）」（halt 11 件中 9 件・BL-291）（v7 2026-10-19: research/ の新しいメモは作らず learnings.md に「メモ候補」として書く（小枠A: Edit は新規ファイルを作れない）（v6 2026-10-06: 既定採用（ゲート②承認）は「実装時に決定された」と同じ扱い（v5: context.md の索引を同時に更新する）））
     research: 13              # 2026-10-20: feature の途中のフェーズではフル e2e を要求せず、最後のフェーズで 1 回（Required Tests に1行で書く）（v12 2026-10-19: backlog 照合は task-planning の候補を引き継ぎ ## Modify のファイル名でだけ・AC の ID を current-task から引き継ぐ（小枠B）（v11 2026-10-19: 削る前に割り当て（aiw tokens の削減の割り当て）を見て各セクションを1回ずつ書き直し、1回だけ測る（BL-283 (ii)。v10 の帯の上端への漸近の対策）（v10 2026-10-15: 帯より上なら上限の内外を問わず帯まで一度で削る（v9 の「上限内なら削らない」が出口になり帯に入らなかった・BL-283 の訂正）（v9 2026-10-09: やめ時は目標帯（上限の 75〜90%）。超えたら帯まで一度で削り、帯に入ったら・上限内なら削らない（BL-283。「8割を超えたら一度で」を置き換え）（v8 2026-10-06: validator と同じ見積もりで測る）（v7: Open Decisions の [推奨あり] / [要回答]・再構成・Trigger 照合）））））
     task-planning: 1          # 2026-10-19: 新設（小枠B: 整形の手順・依頼の対応表・backlog の候補を依頼の言葉で列挙）
   instructions:
@@ -92,6 +95,7 @@ versions:
                                # (キーは宣言名そのもの = instructions/<name>.md)
     backlog-rules: 5          # 2026-10-06: 棚卸しタスクの型（月1回 / open 20 件超で、Trigger 成立・wontfix 候補・統合候補を提案として一覧化）（v4: 採番は全 backlog の最大値 + 1）
     knowledge-files: 1
+    lite-review: 1            # 2026-12-15: 新設（軽量プロファイルの review だけが読む。research-findings.md の 3 節を current-task.md の同名の節で読み替える）
 
 # --------------------------------------------------------
 # Artifact Contract 定義(§7.4)。Validator から artifact キーで参照する。
@@ -109,6 +113,25 @@ artifacts:
         - "## Out of Scope"
         - "## Acceptance Criteria"
         - "## Request Mapping"       # 小枠B（2026-10-19）: 依頼の対応表。中身の完全性は request-mapping validator
+
+  # 軽量プロファイル（2026-12-15・tools/aiw/docs/design-lite.md B）の plan が書く current-task.md。
+  # current-task の見出しに、research-findings.md の代わりに review が読む 3 節を足したもの。
+  # ⚠️ current-task と同じファイルを指す。通常の流れの task-planning は current-task の契約で検査される（こちらは使わない）。
+  plan-task:
+    path: current-task.md
+    contract:
+      type: markdown-sections
+      sections:
+        - "# Task"
+        - "## Goal"
+        - "## Scope"
+        - "## Requirements"
+        - "## Out of Scope"
+        - "## Acceptance Criteria"
+        - "## Request Mapping"
+        - "## Open Decisions"
+        - "## Inferred Behavior"
+        - "## Sibling Parity"
 
   # Codex 入力(M1)。読者は実装者のみ。Current/Target/Delta や Open Decisions は
   # research-findings.md 側に置く。token-range を維持するための分割(設計原則3)。
@@ -541,6 +564,8 @@ steps:
       - path: research-findings.md # Open Decisions / Risk Areas の消し込み確認(M1)
       - path: learnings.md
       - path: backlog.md           # Backlog 転記・消し込みの対象(rev.5)
+      - path: backlog-inbox.md     # 2026-12-15: 軽量プロファイルのタスクが残した未転記の Backlog。ここで backlog.md へ取り込む
+        optional: true             # 入力だけ（書き換えない）。空にするのは承認後の clearBacklogInbox（却下なら残り、再実行でもう一度取り込める）
       - path: feature.md
         optional: true
       - path: research/            # 調査メモ置き場(後続タスクで参照される内容のみ更新)
@@ -570,6 +595,7 @@ steps:
         schema: schemas/task-metadata.schema.json
     postActions:
       - archiveArtifacts
+      - clearBacklogInbox          # 2026-12-15: 取り込み済みの backlog-inbox.md を消す（写しは archiveArtifacts がタスクの記録へ残した後）。無ければ何もしない
       - discardSnapshots           # 小枠A: 差分サマリと却下の退避は archiveArtifacts が記録へ随伴させた後に消す（archive より後）
       - restoreTemplates
       - discardTaskMetadata        # 退避後に削除。空テンプレを残すと file-exists が素通りする
@@ -607,6 +633,150 @@ steps:
     transitions:
       audit-complete:
         next: complete
+
+# --------------------------------------------------------
+# プロファイル（2026-12-15・tools/aiw/docs/design-lite.md）
+# --------------------------------------------------------
+# 工程の並びを差し替える名前つきの定義。起票時に人が指定する（`aiw new-task --profile <name>`。`--lite` は lite の別名）。
+# 指定しなければ上の steps がそのまま使われる。タスクの途中では切り替わらない。
+#
+# - `from: <steps の工程 ID>` は通常の定義を引く。書いたキーだけが置き換わる（浅い上書き）
+# - `from` と一緒に `validators` は書けない（引いた検査が落ちるため）。足すなら `extraValidators`
+# - `retryPolicy.maxRetries` は下げることしかできない
+# - executor / auto / effort などの環境ごとの宣言は、steps と同じく runtime 側で足す（この雛形は clipboard のまま）
+profiles:
+  lite:
+    entry: plan
+    limits:
+      maxChangedFiles: 5           # 宣言（## Modify）と実際の変更の両方に掛かる。根拠は design-lite.md 0.1（下位 1/3 の線）。超えたら人の番として止まる
+
+    steps:
+      # task-planning と research を 1 工程にまとめたもの。research-findings.md は書かない
+      # （review が読む 3 節は current-task.md の末尾に置く・契約は artifacts.plan-task）。
+      plan:
+        role: claude
+        skill: plan
+        optionalInstructions: [local-environment]
+        inputs:
+          - path: user-task.md
+            humanInput: true
+          - path: context.md
+          - path: backlog.md
+            optional: true
+        outputs:
+          - path: current-task.md
+          - path: context-package.md
+          - path: codex-prompt.md
+          - path: current-status.json
+        validators:
+          - type: file-exists
+            onViolation: halt
+            targets: [current-task.md, context-package.md, codex-prompt.md, current-status.json]
+          - type: json-schema
+            onViolation: halt
+            target: current-status.json
+            schema: schemas/current-status.schema.json
+          - type: artifact-contract
+            onViolation: halt
+            artifact: plan-task
+          - type: request-mapping
+            onViolation: halt
+            artifact: plan-task
+          - type: artifact-contract
+            onViolation: halt
+            artifact: context-package
+          - type: artifact-contract
+            onViolation: halt
+            artifact: codex-prompt
+          - type: token-range        # 通常の research と同じ値。上限は実装者の焦点を守る制約で、緩和しない
+            onViolation: halt
+            target: context-package.md
+            min: 250
+            max: 1500
+          - type: change-limit       # 宣言したファイル数が上限を超えたら、halt せず人の承認待ちにする
+            onViolation: ask
+            count: declared
+            declaredFilesFrom: context-package.md
+        approval:                    # 常設のゲートではない。人の判断が要る結果のときだけ止まる（design-lite.md H）
+          required: true
+          actor: human
+          timing: after
+          onReject: rerun
+          onResults: [ux-decision-required]
+        transitions:
+          planned:
+            next: implementation
+          ux-decision-required:      # 人が current-task.md の ## Open Decisions に回答を書いて承認 → plan を再実行
+            next: plan
+
+      implementation:
+        from: implementation         # 検査は通常と同じ（diff-scope は report のまま）
+        extraValidators:
+          - type: change-limit       # 実際の変更数（diff-scope と同じ baseline・同じ除外）
+            onViolation: ask
+            count: changed
+
+      review:
+        from: review                 # Skill・検査は通常と同じ。読む場所の読み替えだけを instructions で足す
+        instructions: [coding-rules, backlog-rules, lite-review]
+        inputs:
+          - path: current-task.md
+          - path: context-package.md
+          - path: current-result.md
+          - path: git-diff
+          - path: test-report.md
+            optional: true
+          - path: scope-violation-report.md
+            optional: true
+        approval:                    # 承認は完了の直前に 1 回（design-lite.md I）。ready のときだけここで止まる
+          required: true
+          actor: human
+          timing: after
+          onReject: rerun
+          onResults: [ready]
+        transitions:
+          ready:
+            next: complete
+            postActions: &liteClose
+              - writeTaskMetadata    # エンジンが機械項目だけを書く（要約・タグは null）
+              - archiveArtifacts
+              - carryBacklog         # review の ## Backlog を backlog-inbox.md へ。通常タスクの reflection が取り込む
+              - discardAttempts
+              - restoreTemplates
+              - discardTaskMetadata
+              - discardAcArtifacts
+              - resetFixAttempts
+          fix-required:              # 修正範囲は人が見ずに fix へ入る。縛るのは fix の diff-scope（halt）と下の上限
+            next: fix
+
+      fix:
+        from: fix                    # 検査は通常と同じ（diff-scope は halt のまま）
+        retryPolicy:
+          counter: fixAttempts
+          maxRetries: 0              # 修正は 1 回だけ。2 回目に入ろうとすると escalate で止まり、人に渡る
+          retryOn:
+            - fix-incomplete
+          onExhausted: escalate
+
+      improve-check:
+        from: improve-check
+        inputs:
+          - path: current-review.md
+          - path: current-result.md
+          - path: current-task.md
+          - path: git-diff
+        approval:                    # 修正が走ったときの、完了の直前のゲート。却下したら止めて人に渡す（やり直す先が無い）
+          required: true
+          actor: human
+          timing: after
+          onReject: halt
+          onResults: [ready-for-reflection]
+        transitions:
+          ready-for-reflection:      # 結果の名前は Skill の語彙のまま（Skill を変えない）。行き先は完了
+            next: complete
+            postActions: *liteClose
+          fix-incomplete:
+            next: fix
 
 auditPolicy:
   cleanReviewThreshold: 5          # Critical/Major ゼロの連続回数。カウンタは CLI 所有
